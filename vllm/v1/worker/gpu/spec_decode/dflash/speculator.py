@@ -147,9 +147,20 @@ class DFlashSpeculator(DraftModelSpeculator):
         return config
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        spec_config = self.vllm_config.speculative_config
+        # Honour speculative_config.enforce_eager: run the draft without CUDA
+        # graphs while the target model keeps its own.
+        draft_eager = spec_config is not None and bool(spec_config.enforce_eager)
+        if draft_eager:
+            logger.info(
+                "%s draft: speculative_config.enforce_eager is set; running the "
+                "draft without CUDA graphs.",
+                self._speculator_name,
+            )
         wants_full = (
             cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and not self.context_kv_only
+            and not draft_eager
         )
         supports_full = (
             self.attn_cg_support.min_cg_support.value
