@@ -22,6 +22,14 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 
+def _gfx1250_fp32_router_enabled() -> bool:
+    from vllm.model_executor.layers.fused_moe.router.rocm_fp32_router_gemm import (
+        gfx1250_fp32_router_enabled,
+    )
+
+    return gfx1250_fp32_router_enabled()
+
+
 @PluggableLayer.register("gate_linear")
 class GateLinear(ReplicatedLinear):
     """MoE gate linear layer with multi-tier GEMM dispatch:
@@ -129,8 +137,11 @@ class GateLinear(ReplicatedLinear):
                     and (is_hopper or is_blackwell)
                     and (input_size, output_size) in self.FP32_SUPPORTED_SHAPES
                 )
-                # FP32 weights: gfx950 only. The gfx1250 path needs BF16 weights.
+                # FP32 weights: gfx950, and gfx1250 when opted in through
+                # VLLM_ROCM_GFX1250_FP32_ROUTER (Triton kernel, see
+                # rocm_fp32_router_gemm). gfx1250's default path needs BF16 weights.
                 or cdna_version == 4
+                or (cdna_version == 5 and _gfx1250_fp32_router_enabled())
             )
         )
         self.allow_bf16x3_router_gemm = (
