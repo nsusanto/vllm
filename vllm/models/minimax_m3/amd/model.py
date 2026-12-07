@@ -1195,6 +1195,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         """gfx1250: HIP norm + RoPE in place on `qkv`, then Triton NVFP4 K/V
         insert and the plain index-K insert; returns q, index-q."""
         from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+            minimax_m3_nvfp4_index_insert,
             minimax_m3_nvfp4_kv_insert,
         )
         from vllm.models.minimax_m3.amd.ops.sparse_pa import (
@@ -1225,7 +1226,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             assert self.indexer is not None
             index_q = qkv.new_empty(
                 (num_tokens, self.index_q_size),
-                dtype=self.indexer.index_cache.dtype,
+                dtype=self.indexer.index_cache.query_dtype,
             )
             ops.fused_minimax_m3_qknorm_rope_kv_insert(
                 qkv,
@@ -1244,7 +1245,12 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 index_q_out=index_q,
             )
             index_k_start = v_start + self.kv_size + self.index_q_size
-            minimax_m3_insert_index_cache(
+            index_insert = (
+                minimax_m3_nvfp4_index_insert
+                if self.indexer.index_cache.dtype == torch.uint8
+                else minimax_m3_insert_index_cache
+            )
+            index_insert(
                 qkv[:, index_k_start : index_k_start + self.idx_head_dim],
                 self.indexer.index_cache.kv_cache,
                 fwd_slot_mapping[self.indexer.index_cache.prefix],

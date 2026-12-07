@@ -224,3 +224,62 @@ def minimax_m3_nvfp4_kv_insert(
         num_kv_heads,
         num_warps=1,
     )
+
+
+# ---------------------------------------------------------------------------
+# Index-K pages: `[128 tokens x 64 B e2m1][128 tokens x 8 B e4m3 scales]`,
+# token-major, no swizzle, no global scale (the FlyDSL index page bytes).
+# ---------------------------------------------------------------------------
+@triton.jit
+def nvfp4_index_tile(page_ptr, t, d):
+    """Index keys at (token `t`, dim `d`) broadcast index tensors -> fp32."""
+    data = tl.load(page_ptr + t * 64 + d // 2)
+    code = (data.to(tl.int32) >> ((d % 2) * 4)) & 15
+    s = tl.load(page_ptr + 8192 + t * 8 + d // 16).to(tl.int32)
+    return _e2m1_value(code) * _e4m3_value(s)
+
+
+@triton.jit
+def _nvfp4_index_insert_kernel(
+    k_ptr,  # [n, 128] (last dim contiguous)
+    slot_ptr,  # [n] int64, < 0 skips
+    cache_ptr,  # uint8 index pages
+    stride_kn,
+    stride_page,
+):
+    tok = tl.program_id(0)
+    slot = tl.load(slot_ptr + tok)
+    if slot < 0:
+        return
+    page = slot // 128
+    t = (slot % 128).to(tl.int32)
+    page_ptr = cache_ptr + page.to(tl.int64) * stride_page
+    gi = tl.arange(0, 8)
+    dims = gi[:, None] * 16 + tl.arange(0, 16)[None, :]
+    x = tl.load(k_ptr + tok * stride_kn + dims).to(tl.float32)
+    codes, sb = _quant_row(x, 1.0)
+    lo, hi = tl.split(tl.reshape(codes, (64, 2)))
+    tl.store(page_ptr + t * 64 + tl.arange(0, 64), (lo | (hi << 4)).to(tl.uint8))
+    tl.store(page_ptr + 8192 + t * 8 + gi, sb.to(tl.uint8))
+
+
+def minimax_m3_nvfp4_index_insert(
+    index_k: torch.Tensor,  # [n, 128] bf16 (normed + roped)
+    index_cache: torch.Tensor,  # [blocks, 128, 72] uint8
+    slot_mapping: torch.Tensor,  # [n] int64
+) -> None:
+    """Quantize index keys into NVFP4 index pages; slots < 0 skip."""
+    n = index_k.shape[0]
+    if n == 0 or index_cache.numel() == 0:
+        return
+    assert index_k.shape[1] == HEAD_DIM and index_k.stride(1) == 1
+    assert index_cache.dtype == torch.uint8
+    assert index_cache.stride(1) == 72 and index_cache.stride(2) == 1
+    _nvfp4_index_insert_kernel[(n,)](
+        index_k,
+        slot_mapping,
+        index_cache,
+        index_k.stride(0),
+        index_cache.stride(0),
+        num_warps=1,
+    )

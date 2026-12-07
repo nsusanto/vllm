@@ -617,7 +617,14 @@ def select_indexer_impl_cls(
                 "supports fp8 through the AITER MSA indexer."
             )
     is_sm100 = is_cuda and current_platform.is_device_capability_family(100)
-    if indexer_kv_dtype == "nvfp4":
+    # gfx1250 has no NVFP4 indexer kernels; the Triton scorers decode the ROCm
+    # index pages (amd/ops/nvfp4_triton.py) in-kernel instead.
+    rocm_nvfp4_triton = False
+    if indexer_kv_dtype == "nvfp4" and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1250
+
+        rocm_nvfp4_triton = on_gfx1250()
+    if indexer_kv_dtype == "nvfp4" and not rocm_nvfp4_triton:
         if not (
             is_cuda
             and (
@@ -670,7 +677,7 @@ def select_indexer_impl_cls(
             indexer_kv_dtype,
         )
         return MiniMaxM3IndexerFlashInferImpl
-    if indexer_kv_dtype not in ("bf16", "fp8", "fp8_e4m3"):
+    if indexer_kv_dtype not in ("bf16", "fp8", "fp8_e4m3") and not rocm_nvfp4_triton:
         raise NotImplementedError(
             f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the "
             "Triton indexer impl."
