@@ -172,7 +172,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.vllm_config,
             self.device,
             cudagraph_mode,
-            decode_query_lens={self.num_query_per_req: self.max_num_reqs},
+            decode_query_lens={self.num_query_per_req: min(self.max_num_reqs, int(__import__("os").environ.get("MM31_DSPARK_CG_MAX_REQS", self.max_num_reqs)))},  # mm31 workaround: cap draft graph sizes (gfx1250 capture crash above 32 reqs); unset = original
         )
 
     def capture(self) -> None:
