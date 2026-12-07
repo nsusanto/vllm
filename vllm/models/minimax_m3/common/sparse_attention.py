@@ -490,6 +490,9 @@ class MiniMaxM3SparseImpl(AttentionImplBase[MiniMaxM3SparseMetadata]):
 class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
     """Triton block-sparse attend (`minimax_m3_sparse_attn`) + Triton decode."""
 
+    # uint8 NVFP4 pages (ROCm byte layout), decoded in the kernels.
+    use_nvfp4_kv: bool = False
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -518,11 +521,14 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         hd = self.head_size
         q = query[:num_tokens].view(-1, self.num_heads, hd)
         out = output[:num_tokens].view(-1, self.num_heads, hd)
+        scaled = self.use_fp8_kv or self.use_nvfp4_kv
         kv_cache = (
-            kv_cache.view(self.kv_cache_fp8_dtype) if self.use_fp8_kv else kv_cache
+            kv_cache.view(self.kv_cache_fp8_dtype)
+            if self.use_fp8_kv and not self.use_nvfp4_kv
+            else kv_cache
         )
-        k_scale = getattr(layer, "_k_scale", None) if self.use_fp8_kv else None
-        v_scale = getattr(layer, "_v_scale", None) if self.use_fp8_kv else None
+        k_scale = getattr(layer, "_k_scale", None) if scaled else None
+        v_scale = getattr(layer, "_v_scale", None) if scaled else None
 
         # Decode [:nd]: split-K over the selected blocks (request-major chunks).
         if main_md.num_decodes > 0:
@@ -644,6 +650,25 @@ def select_main_backend_and_impl_cls(
             f"cache dtype, got {kv_cache_dtype}"
         )
     if use_nvfp4 and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250():
+            # No FlyDSL NVFP4 kernels for gfx1250: the Triton attend decodes
+            # the same pages.
+            from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
+                MiniMaxM3SparseRocmNvfp4TritonBackend,
+                MiniMaxM3SparseRocmNvfp4TritonImpl,
+            )
+
+            logger.info_once(
+                "MiniMax M3 sparse attention selected Triton NVFP4 "
+                "(gfx1250, topk_blocks=%s)",
+                topk_blocks,
+            )
+            return (
+                MiniMaxM3SparseRocmNvfp4TritonBackend,
+                MiniMaxM3SparseRocmNvfp4TritonImpl,
+            )
         from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
             MiniMaxM3SparseRocmNvfp4Backend,
             MiniMaxM3SparseRocmNvfp4Impl,

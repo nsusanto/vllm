@@ -604,9 +604,10 @@ def select_indexer_impl_cls(
     is_fp8 = indexer_kv_dtype in ("fp8", "fp8_e4m3")
     if is_fp8:
         if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx942
+            from vllm.platforms.rocm import on_gfx942, on_gfx1250
 
-            fp8_ok = on_gfx942()
+            # gfx1250 (WMMA) has OCP e4m3 dots like gfx942's fnuz ones.
+            fp8_ok = on_gfx942() or on_gfx1250()
         else:
             fp8_ok = is_cuda and current_platform.supports_fp8()
         if not fp8_ok:

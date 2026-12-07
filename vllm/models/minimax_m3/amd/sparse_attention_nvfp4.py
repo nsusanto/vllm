@@ -16,6 +16,7 @@ from vllm.forward_context import get_forward_context
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
+    MiniMaxM3SparseTritonImpl,
     MiniMaxM3SparseMetadata,
     MiniMaxM3SparseMetadataBuilder,
     minimax_m3_query_token_positions,
@@ -213,3 +214,26 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
             out_q=out_q[:nd],
             out_scale=out_scale[:nd],
         )
+
+
+class MiniMaxM3SparseRocmNvfp4TritonBackend(MiniMaxM3SparseRocmNvfp4Backend):
+    """The same NVFP4 pages, attended by the portable Triton kernels (gfx1250)."""
+
+    @staticmethod
+    def get_builder_cls() -> type["MiniMaxM3SparseMetadataBuilder"]:
+        return MiniMaxM3SparseMetadataBuilder
+
+
+class MiniMaxM3SparseRocmNvfp4TritonImpl(MiniMaxM3SparseTritonImpl):
+    """Triton sparse attend decoding NVFP4 pages in-kernel (bf16 compute)."""
+
+    use_nvfp4_kv = True
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if (self.head_size, self.block_size) != (128, 128):
+            raise ValueError(
+                "MiniMax M3 Triton NVFP4 attend needs head_dim 128 and 128-token "
+                f"blocks (got {self.head_size}, {self.block_size})"
+            )
+        self.use_fp8_kv = False
