@@ -218,6 +218,19 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
         )
 
 
+def nvfp4_dequant_page_budget(vllm_config: VllmConfig, block_size: int) -> int:
+    """Pages a prefill batch dequantizes at most: always one full-length
+    request. Larger batches decode the NVFP4 pages in-kernel instead."""
+    scheduler_config = vllm_config.scheduler_config
+    return cdiv(
+        max(
+            vllm_config.model_config.max_model_len,
+            4 * scheduler_config.max_num_batched_tokens,
+        ),
+        block_size,
+    )
+
+
 class MiniMaxM3SparseRocmNvfp4TritonMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
     """Adds the compact layout prefill dequantizes its NVFP4 pages into."""
 
@@ -229,14 +242,8 @@ class MiniMaxM3SparseRocmNvfp4TritonMetadataBuilder(MiniMaxM3SparseMetadataBuild
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # Scratch bound: always fits one full-length request. Larger prefill
-        # batches decode the NVFP4 pages in the attend kernel instead.
-        self.max_dequant_pages = cdiv(
-            max(
-                vllm_config.model_config.max_model_len,
-                4 * vllm_config.scheduler_config.max_num_batched_tokens,
-            ),
-            kv_cache_spec.block_size,
+        self.max_dequant_pages = nvfp4_dequant_page_budget(
+            vllm_config, kv_cache_spec.block_size
         )
 
     def build(
@@ -267,7 +274,8 @@ class MiniMaxM3SparseRocmNvfp4TritonBackend(MiniMaxM3SparseRocmNvfp4Backend):
 
 
 class MiniMaxM3SparseRocmNvfp4TritonImpl(MiniMaxM3SparseTritonImpl):
-    """Triton sparse attend decoding NVFP4 pages in-kernel (bf16 compute)."""
+    """Triton sparse attend over NVFP4 pages: decode reads them in-kernel,
+    prefill attends a dequantized bf16 copy."""
 
     use_nvfp4_kv = True
 

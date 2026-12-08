@@ -23,6 +23,9 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
     MiniMaxM3IndexerMSAMetadata,
     _score_width,
 )
+from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
+    nvfp4_dequant_page_budget,
+)
 from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerDecodeMetadata,
@@ -32,7 +35,6 @@ from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerTritonMetadataBuilder,
 )
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.ubatching import dbo_enabled
@@ -283,14 +285,8 @@ class MiniMaxM3IndexerRocmNvfp4TritonMetadataBuilder(
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # Scratch bound: always fits one full-length request. Larger prefill
-        # batches score the NVFP4 pages in the kernel instead.
-        self.max_dequant_pages = cdiv(
-            max(
-                vllm_config.model_config.max_model_len,
-                4 * vllm_config.scheduler_config.max_num_batched_tokens,
-            ),
-            kv_cache_spec.block_size,
+        self.max_dequant_pages = nvfp4_dequant_page_budget(
+            vllm_config, kv_cache_spec.block_size
         )
 
     def build(
@@ -327,6 +323,6 @@ class MiniMaxM3IndexerRocmNvfp4TritonBackend(MiniMaxM3IndexerBackend):
 
 
 class MiniMaxM3IndexerRocmNvfp4TritonImpl(MiniMaxM3IndexerTritonImpl):
-    """Triton indexer over NVFP4 index pages; prefill scores a bf16 copy."""
+    """Triton indexer over NVFP4 index pages; prefill scores an FP8 copy."""
 
     indexer_backend_cls = MiniMaxM3IndexerRocmNvfp4TritonBackend
