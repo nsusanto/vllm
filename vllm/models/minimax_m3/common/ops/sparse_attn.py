@@ -19,8 +19,8 @@ leaves the prefill kernels (which parallelize over the query dim) idle.
 
 import torch
 
-from vllm.platforms import current_platform
 from vllm.models.minimax_m3.amd.ops.nvfp4_triton import nvfp4_k_tile, nvfp4_v_tile
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 # One sparse block == one KV page.
@@ -181,9 +181,7 @@ def _gqa_sparse_fwd_kernel(
                     kv_cache_ptr + page * stride_kv_blk,
                     pid_kh,
                     NVFP4_KV_HEADS,
-                    off_d,
-                    off_n,
-                    d_mask[:, None] & pos_mask[None, :],
+                    pos_mask,
                 )
                 if KV_SCALE_MODE == 1:
                     k = k * tl.load(k_scale_ptr)
@@ -225,9 +223,7 @@ def _gqa_sparse_fwd_kernel(
                     kv_cache_ptr + page * stride_kv_blk,
                     pid_kh,
                     NVFP4_KV_HEADS,
-                    off_n,
-                    off_d,
-                    pos_mask[:, None] & d_mask[None, :],
+                    pos_mask,
                 )
                 if KV_SCALE_MODE == 1:
                     v = v * tl.load(v_scale_ptr)
@@ -408,12 +404,7 @@ def _gqa_sparse_decode_kernel(
                 k = (k * k_scale[None, :]).to(q.dtype)
         if NVFP4_KV_HEADS > 0:
             k = nvfp4_k_tile(
-                kv_cache_ptr + page * stride_kv_blk,
-                pid_kh,
-                NVFP4_KV_HEADS,
-                off_d,
-                off_n,
-                d_mask[:, None] & pos_mask[None, :],
+                kv_cache_ptr + page * stride_kv_blk, pid_kh, NVFP4_KV_HEADS, pos_mask
             )
             if KV_SCALE_MODE == 1:
                 k = k * tl.load(k_scale_ptr)
@@ -451,12 +442,7 @@ def _gqa_sparse_decode_kernel(
                 v = (v * v_scale[:, None]).to(q.dtype)
         if NVFP4_KV_HEADS > 0:
             v = nvfp4_v_tile(
-                kv_cache_ptr + page * stride_kv_blk,
-                pid_kh,
-                NVFP4_KV_HEADS,
-                off_n,
-                off_d,
-                pos_mask[:, None] & d_mask[None, :],
+                kv_cache_ptr + page * stride_kv_blk, pid_kh, NVFP4_KV_HEADS, pos_mask
             )
             if KV_SCALE_MODE == 1:
                 v = v * tl.load(v_scale_ptr)
@@ -801,6 +787,8 @@ def minimax_m3_sparse_attn_decode(
         VARLEN=varlen,
         NVFP4_KV_HEADS=nvfp4_kv_heads,
         **pdl_launch,
+        # NVFP4 tile decode spills at the default 4 warps (2x slower at 64 reqs).
+        **({"num_warps": 8} if nvfp4_kv_heads else {}),
     )
     merge_grid = (total_q, num_heads)
     _merge_topk_attn_out_kernel[merge_grid](

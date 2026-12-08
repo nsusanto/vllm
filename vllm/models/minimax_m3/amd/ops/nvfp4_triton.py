@@ -23,6 +23,12 @@ HEAD_DIM = 128
 HEAD_DATA_BYTES = BLOCK * HEAD_DIM // 2  # 8192
 HEAD_SCALE_BYTES = BLOCK * HEAD_DIM // 16  # 1024
 HEAD_BYTES = HEAD_DATA_BYTES + HEAD_SCALE_BYTES  # 9216
+# The same sizes as constexprs, for use inside the jitted tile decoders.
+_BLOCK_C = tl.constexpr(BLOCK)
+_HEAD_DIM_C = tl.constexpr(HEAD_DIM)
+_HEAD_DATA_C = tl.constexpr(HEAD_DATA_BYTES)
+_HEAD_SCALE_C = tl.constexpr(HEAD_SCALE_BYTES)
+_HEAD_BYTES_C = tl.constexpr(HEAD_BYTES)
 
 
 @triton.jit
@@ -47,38 +53,84 @@ def _e4m3_value(b):
 
 
 @triton.jit
-def nvfp4_k_tile(page_ptr, kh, num_kv_heads, off_d, off_n, mask):
-    """K of head `kh` as fp32 `[D, N]` (dims x tokens) from a page base pointer."""
-    d = off_d[:, None]
-    t = off_n[None, :]
-    data = tl.load(page_ptr + kh * 8192 + t * 64 + d // 2, mask=mask, other=0)
-    code = (data.to(tl.int32) >> ((d % 2) * 4)) & 15
-    g = d // 16
-    r = t % 32
-    n = 4 * (r // 8) + r % 4
-    sb = ((((t // 32) * 4 + g // 2) * 16 + n) * 2 + (r % 8) // 4) * 2 + g % 2
-    s = tl.load(
-        page_ptr + num_kv_heads * 8192 + kh * 1024 + sb, mask=mask, other=0
-    ).to(tl.int32)
-    return _e2m1_value(code) * _e4m3_value(s)
+def _e2m1_bits_value(code):
+    """E2M1 nibble (int32, 0..15) -> fp32, assembled from its bits."""
+    e = (code >> 1) & 3
+    m = code & 1
+    mag = tl.where(e == 0, m * 0x3F000000, ((e + 126) << 23) | (m << 22))
+    return (mag | ((code & 8) << 28)).to(tl.float32, bitcast=True)
 
 
 @triton.jit
-def nvfp4_v_tile(page_ptr, kh, num_kv_heads, off_n, off_d, mask):
-    """V of head `kh` as fp32 `[N, D]` (tokens x dims) from a page base pointer."""
-    side = page_ptr + num_kv_heads * 9216
-    t = off_n[:, None]
-    d = off_d[None, :]
+def _e4m3_bits_value(b):
+    """Non-negative e4m3fn byte (int32) -> fp32, assembled from its bits."""
+    e = (b >> 3) & 15
+    m = b & 7
+    normal = (((e + 120) << 23) | (m << 20)).to(tl.float32, bitcast=True)
+    return tl.where(e == 0, m.to(tl.float32) * 0.001953125, normal)  # m * 2^-9
+
+
+@triton.jit
+def _group_scales(s):
+    """Scale bytes `[128 tokens, 8 groups]` -> fp32 `[128, 128]` (16 dims per group)."""
+    v = _e4m3_bits_value(s)
+    return tl.reshape(tl.broadcast_to(v[:, :, None], (128, 8, 16)), (128, 128))
+
+
+@triton.jit
+def nvfp4_k_tile(page_ptr, kh, num_kv_heads, tok_mask):
+    """K of head `kh` as fp32 `[D, N]` (dims x tokens) from a page base pointer.
+
+    `tok_mask` `[N]` zeroes tokens outside the sequence. Each token's 64 data
+    bytes are contiguous, so the page is read with whole-row loads.
+    """
+    t = tl.arange(0, _BLOCK_C)
+    j = tl.arange(0, _HEAD_DIM_C // 2)
     data = tl.load(
-        side + kh * 8192 + (t // 8) * 512 + d * 4 + (t % 8) // 2, mask=mask, other=0
-    )
-    code = (data.to(tl.int32) >> ((t % 2) * 4)) & 15
-    s = tl.load(
-        side + num_kv_heads * 8192 + kh * 1024 + (d // 16) * 128 + t,
-        mask=mask,
+        page_ptr + kh * _HEAD_DATA_C + t[:, None] * 64 + j[None, :],
+        mask=tok_mask[:, None],
         other=0,
     ).to(tl.int32)
-    return _e2m1_value(code) * _e4m3_value(s)
+    # d = 2j + nibble
+    code = tl.reshape(tl.join(data & 15, data >> 4), (_BLOCK_C, _HEAD_DIM_C))
+    g = tl.arange(0, 8)[None, :]
+    r = t % 32
+    n = 4 * (r // 8) + r % 4
+    sb = (
+        ((((t // 32) * 4)[:, None] + g // 2) * 16 + n[:, None]) * 2
+        + ((r % 8) // 4)[:, None]
+    ) * 2 + g % 2
+    s = tl.load(
+        page_ptr + num_kv_heads * _HEAD_DATA_C + kh * _HEAD_SCALE_C + sb,
+        mask=tok_mask[:, None],
+        other=0,
+    ).to(tl.int32)
+    return tl.trans(_e2m1_bits_value(code) * _group_scales(s))
+
+
+@triton.jit
+def nvfp4_v_tile(page_ptr, kh, num_kv_heads, tok_mask):
+    """V of head `kh` as fp32 `[N, D]` (tokens x dims) from a page base pointer.
+
+    A token octet's 512 data bytes are contiguous (4 bytes per dim, two tokens
+    per byte), so the page is read as one contiguous `[16, 128, 4]` block.
+    """
+    side = page_ptr + num_kv_heads * _HEAD_BYTES_C
+    o = tl.arange(0, _BLOCK_C // 8)[:, None, None]
+    d = tl.arange(0, _HEAD_DIM_C)[None, :, None]
+    i = tl.arange(0, 4)[None, None, :]
+    data = tl.load(side + kh * _HEAD_DATA_C + o * 512 + d * 4 + i).to(tl.int32)
+    code = tl.reshape(tl.join(data & 15, data >> 4), (_BLOCK_C // 8, _HEAD_DIM_C, 8))
+    # t = 8o + w
+    code = tl.reshape(tl.permute(code, (0, 2, 1)), (_BLOCK_C, _HEAD_DIM_C))
+    t = tl.arange(0, _BLOCK_C)[:, None]
+    g = tl.arange(0, 8)[None, :]
+    s = tl.load(
+        side + num_kv_heads * _HEAD_DATA_C + kh * _HEAD_SCALE_C + g * _BLOCK_C + t,
+        mask=tok_mask[:, None],
+        other=0,
+    ).to(tl.int32)
+    return _e2m1_bits_value(code) * _group_scales(s)
 
 
 @triton.jit
@@ -283,3 +335,103 @@ def minimax_m3_nvfp4_index_insert(
         index_cache.stride(0),
         num_warps=1,
     )
+
+
+@triton.jit
+def _nvfp4_kv_dequant_pages_kernel(
+    cache_ptr,
+    stride_page,
+    block_table_ptr,
+    stride_bt,
+    seq_lens_ptr,
+    page_start_ptr,
+    out_ptr,
+    stride_out_page,
+    stride_out_h,
+    stride_out_t,
+    k_scale_ptr,
+    v_scale_ptr,
+    num_kv_heads,
+    HAS_SCALE: tl.constexpr,
+):
+    i = tl.program_id(0)  # logical block of the request
+    b = tl.program_id(1)
+    kh = tl.program_id(2)
+    if i >= (tl.load(seq_lens_ptr + b) + _BLOCK_C - 1) // _BLOCK_C:
+        return
+    page = tl.load(block_table_ptr + b * stride_bt + i).to(tl.int64)
+    base = cache_ptr + page * stride_page
+    every = tl.full((_BLOCK_C,), 1, tl.int1)
+    k = nvfp4_k_tile(base, kh, num_kv_heads, every)  # [D, N]
+    v = nvfp4_v_tile(base, kh, num_kv_heads, every)  # [N, D]
+    if HAS_SCALE:
+        k = k * tl.load(k_scale_ptr)
+        v = v * tl.load(v_scale_ptr)
+    t = tl.arange(0, _BLOCK_C)
+    d = tl.arange(0, _HEAD_DIM_C)
+    dst = (tl.load(page_start_ptr + b) + i).to(tl.int64)
+    o = out_ptr + dst * stride_out_page + kh * stride_out_h
+    ty = out_ptr.dtype.element_ty
+    tl.store(o + t[None, :] * stride_out_t + d[:, None], k.to(ty))
+    tl.store(o + t[:, None] * stride_out_t + _HEAD_DIM_C + d[None, :], v.to(ty))
+
+
+def minimax_m3_nvfp4_kv_dequant_layout(
+    seq_lens: torch.Tensor,  # [num_reqs] int32
+    max_seq_len: int,  # >= every seq_len
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(page_start [num_reqs], block_table [num_reqs, cdiv(max_seq_len, 128)])`
+    of the compact cache `minimax_m3_nvfp4_kv_dequant_pages` writes: request
+    `b`'s pages are stored back to back from `page_start[b]`."""
+    num_blocks = (seq_lens + BLOCK - 1) // BLOCK
+    page_start = (torch.cumsum(num_blocks, 0) - num_blocks).to(torch.int32)
+    block_table = page_start[:, None] + torch.arange(
+        triton.cdiv(max_seq_len, BLOCK), device=seq_lens.device, dtype=torch.int32
+    )
+    return page_start, block_table
+
+
+def minimax_m3_nvfp4_kv_dequant_pages(
+    kv_cache: torch.Tensor,  # uint8 [num_blocks, 2 * num_kv_heads, 128, 72] pages
+    block_table: torch.Tensor,  # [num_reqs, max_blocks]
+    seq_lens: torch.Tensor,  # [num_reqs] int32
+    page_start: torch.Tensor,  # [num_reqs] int32
+    max_blocks: int,  # >= every ceil(seq_len / 128)
+    total_pages: int,  # >= sum of ceil(seq_len / 128)
+    k_scale: torch.Tensor | None,
+    v_scale: torch.Tensor | None,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Dequantize every page the requests attend into a compact `dtype` cache
+    `[total_pages, num_kv_heads, 128, 2 * 128]` (K | V per token), laid out by
+    `minimax_m3_nvfp4_kv_dequant_layout`. e2m1 x e4m3 is exact in fp32 and the
+    global scale is applied in fp32 as in the in-kernel decode, so the attend
+    sees the same values."""
+    num_kv_heads = kv_cache.shape[1] // 2
+    num_reqs = seq_lens.shape[0]
+    pages = torch.empty(
+        max(total_pages, 1),
+        num_kv_heads,
+        BLOCK,
+        2 * HEAD_DIM,
+        dtype=dtype,
+        device=kv_cache.device,
+    )
+    has_scale = k_scale is not None
+    _nvfp4_kv_dequant_pages_kernel[(max_blocks, num_reqs, num_kv_heads)](
+        kv_cache,
+        kv_cache.stride(0),
+        block_table,
+        block_table.stride(0),
+        seq_lens,
+        page_start,
+        pages,
+        pages.stride(0),
+        pages.stride(1),
+        pages.stride(2),
+        k_scale if has_scale else pages,
+        v_scale if has_scale else pages,
+        num_kv_heads,
+        HAS_SCALE=has_scale,
+    )
+    return pages

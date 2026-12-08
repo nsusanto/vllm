@@ -11,16 +11,18 @@ from typing import ClassVar
 
 import torch
 
+from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
-    MiniMaxM3SparseTritonImpl,
     MiniMaxM3SparseMetadata,
     MiniMaxM3SparseMetadataBuilder,
+    MiniMaxM3SparseTritonImpl,
     minimax_m3_query_token_positions,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size, nvfp4_kv_cache_full_dim
 from vllm.v1.attention.backend import AttentionLayer, CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
@@ -216,12 +218,52 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
         )
 
 
+class MiniMaxM3SparseRocmNvfp4TritonMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
+    """Adds the compact layout prefill dequantizes its NVFP4 pages into."""
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Scratch bound: always fits one full-length request. Larger prefill
+        # batches decode the NVFP4 pages in the attend kernel instead.
+        self.max_dequant_pages = cdiv(
+            max(
+                vllm_config.model_config.max_model_len,
+                4 * vllm_config.scheduler_config.max_num_batched_tokens,
+            ),
+            kv_cache_spec.block_size,
+        )
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> MiniMaxM3SparseMetadata:
+        from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+            minimax_m3_nvfp4_kv_dequant_layout,
+        )
+
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        p = metadata.prefill
+        if p is not None and p.total_kv_blocks <= self.max_dequant_pages:
+            p.dequant_page_start, p.dequant_block_table = (
+                minimax_m3_nvfp4_kv_dequant_layout(p.seq_lens, p.max_seq_len)
+            )
+        return metadata
+
+
 class MiniMaxM3SparseRocmNvfp4TritonBackend(MiniMaxM3SparseRocmNvfp4Backend):
     """The same NVFP4 pages, attended by the portable Triton kernels (gfx1250)."""
 
     @staticmethod
-    def get_builder_cls() -> type["MiniMaxM3SparseMetadataBuilder"]:
-        return MiniMaxM3SparseMetadataBuilder
+    def get_builder_cls() -> type["MiniMaxM3SparseRocmNvfp4TritonMetadataBuilder"]:
+        return MiniMaxM3SparseRocmNvfp4TritonMetadataBuilder
 
 
 class MiniMaxM3SparseRocmNvfp4TritonImpl(MiniMaxM3SparseTritonImpl):

@@ -230,6 +230,12 @@ class MiniMaxM3SparsePrefillMetadata:
     query_req_id: torch.Tensor | None = None
     query_abs_pos: torch.Tensor | None = None
 
+    # Triton NVFP4 prefill: the compact dequantized cache's page starts and
+    # block table (``minimax_m3_nvfp4_kv_dequant_layout``); None decodes the
+    # NVFP4 pages in the attend kernel instead.
+    dequant_page_start: torch.Tensor | None = None
+    dequant_block_table: torch.Tensor | None = None
+
 
 @dataclass
 class MiniMaxM3SparseDecodeMetadata:
@@ -561,11 +567,36 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         if main_md.num_prefills > 0:
             p = main_md.prefill
             assert p is not None
+            prefill_cache, prefill_block_table = kv_cache, p.block_table
+            if (
+                p.dequant_block_table is not None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                # Decode each attended NVFP4 page once instead of once per query
+                # token, then run the bf16 attend over the compact copy.
+                from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+                    minimax_m3_nvfp4_kv_dequant_pages,
+                )
+
+                assert p.dequant_page_start is not None
+                prefill_cache = minimax_m3_nvfp4_kv_dequant_pages(
+                    kv_cache,
+                    p.block_table,
+                    p.seq_lens,
+                    p.dequant_page_start,
+                    p.dequant_block_table.shape[1],
+                    p.total_kv_blocks,
+                    k_scale,
+                    v_scale,
+                    q.dtype,
+                )
+                prefill_block_table = p.dequant_block_table
+                attn_prefill, k_scale, v_scale = minimax_m3_sparse_attn, None, None
             attn_prefill(
                 q[nd:],
-                kv_cache,
+                prefill_cache,
                 topk[:, nd:num_tokens, :],
-                p.block_table,
+                prefill_block_table,
                 p.cu_seqlens_q,
                 p.seq_lens,
                 p.context_lens,
