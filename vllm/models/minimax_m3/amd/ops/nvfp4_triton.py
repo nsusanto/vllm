@@ -198,9 +198,21 @@ def _nvfp4_kv_insert_kernel(
     stride_vh,
     stride_page,
     num_kv_heads,
+    ik_ptr,  # [n, 128] index keys (HAS_INDEX)
+    islot_ptr,
+    icache_ptr,
+    stride_ikn,
+    stride_ipage,
+    HAS_INDEX: tl.constexpr,
 ):
     tok = tl.program_id(0)
     kh = tl.program_id(1)
+    if HAS_INDEX:
+        if kh == num_kv_heads:
+            _index_insert_token(
+                ik_ptr, islot_ptr, icache_ptr, stride_ikn, stride_ipage, tok
+            )
+            return
     slot = tl.load(slot_ptr + tok)
     if slot < 0:
         return
@@ -245,17 +257,28 @@ def minimax_m3_nvfp4_kv_insert(
     slot_mapping: torch.Tensor,  # [n] int64
     k_scale: torch.Tensor,
     v_scale: torch.Tensor,
+    index_k: torch.Tensor | None = None,  # [n, 128] bf16 (normed + roped)
+    index_cache: torch.Tensor | None = None,  # [blocks, 128, 72] uint8
+    index_slot_mapping: torch.Tensor | None = None,  # [n] int64
 ) -> None:
-    """Quantize K / V into NVFP4 pages (FlyDSL byte layout); slots < 0 skip."""
+    """Quantize K / V into NVFP4 pages (FlyDSL byte layout); slots < 0 skip.
+    With `index_k`, the same launch also quantizes the index keys into the
+    NVFP4 index pages (`minimax_m3_nvfp4_index_insert`)."""
     n, num_kv_heads, head_dim = k.shape
     if n == 0 or kv_cache.numel() == 0:
+        if index_k is not None:
+            assert index_cache is not None and index_slot_mapping is not None
+            minimax_m3_nvfp4_index_insert(index_k, index_cache, index_slot_mapping)
         return
+    has_index = index_k is not None and index_cache.numel() != 0
+    if has_index:
+        _check_index_insert(index_k, index_cache)
     assert head_dim == HEAD_DIM and v.shape == k.shape
     assert k.stride(2) == 1 and v.stride(2) == 1
     assert kv_cache.dtype == torch.uint8 and kv_cache.shape[1] == 2 * num_kv_heads
     assert kv_cache.stride(0) % 4 == 0
     assert kv_cache.stride(1) == BLOCK * 72 and kv_cache.stride(3) == 1
-    _nvfp4_kv_insert_kernel[(n, num_kv_heads)](
+    _nvfp4_kv_insert_kernel[(n, num_kv_heads + has_index)](
         k,
         v,
         slot_mapping,
@@ -268,6 +291,12 @@ def minimax_m3_nvfp4_kv_insert(
         v.stride(1),
         kv_cache.stride(0),
         num_kv_heads,
+        index_k if has_index else k,
+        index_slot_mapping if has_index else slot_mapping,
+        index_cache if has_index else kv_cache,
+        index_k.stride(0) if has_index else 0,
+        index_cache.stride(0) if has_index else 0,
+        HAS_INDEX=has_index,
         num_warps=1,
     )
 
@@ -292,17 +321,10 @@ def nvfp4_index_tile(page_ptr):
 
 
 @triton.jit
-def _nvfp4_index_insert_kernel(
-    k_ptr,  # [n, 128] (last dim contiguous)
-    slot_ptr,  # [n] int64, < 0 skips
-    cache_ptr,  # uint8 index pages
-    stride_kn,
-    stride_page,
-):
-    tok = tl.program_id(0)
+def _index_insert_token(k_ptr, slot_ptr, cache_ptr, stride_kn, stride_page, tok):
     slot = tl.load(slot_ptr + tok)
-    if slot < 0:
-        return
+    ok = slot >= 0  # < 0 skips (masked stores, no early return in a helper)
+    slot = tl.maximum(slot, 0)
     page = slot // 128
     t = (slot % 128).to(tl.int32)
     page_ptr = cache_ptr + page.to(tl.int64) * stride_page
@@ -311,8 +333,28 @@ def _nvfp4_index_insert_kernel(
     x = tl.load(k_ptr + tok * stride_kn + dims).to(tl.float32)
     codes, sb = _quant_row(x, 1.0)
     lo, hi = tl.split(tl.reshape(codes, (64, 2)))
-    tl.store(page_ptr + t * 64 + tl.arange(0, 64), (lo | (hi << 4)).to(tl.uint8))
-    tl.store(page_ptr + 8192 + t * 8 + gi, sb.to(tl.uint8))
+    bytes_ = (lo | (hi << 4)).to(tl.uint8)
+    tl.store(page_ptr + t * 64 + tl.arange(0, 64), bytes_, mask=ok)
+    tl.store(page_ptr + 8192 + t * 8 + gi, sb.to(tl.uint8), mask=ok)
+
+
+@triton.jit
+def _nvfp4_index_insert_kernel(
+    k_ptr,  # [n, 128] (last dim contiguous)
+    slot_ptr,  # [n] int64, < 0 skips
+    cache_ptr,  # uint8 index pages
+    stride_kn,
+    stride_page,
+):
+    _index_insert_token(
+        k_ptr, slot_ptr, cache_ptr, stride_kn, stride_page, tl.program_id(0)
+    )
+
+
+def _check_index_insert(index_k: torch.Tensor, index_cache: torch.Tensor) -> None:
+    assert index_k.shape[1] == HEAD_DIM and index_k.stride(1) == 1
+    assert index_cache.dtype == torch.uint8
+    assert index_cache.stride(1) == 72 and index_cache.stride(2) == 1
 
 
 def minimax_m3_nvfp4_index_insert(
@@ -324,9 +366,7 @@ def minimax_m3_nvfp4_index_insert(
     n = index_k.shape[0]
     if n == 0 or index_cache.numel() == 0:
         return
-    assert index_k.shape[1] == HEAD_DIM and index_k.stride(1) == 1
-    assert index_cache.dtype == torch.uint8
-    assert index_cache.stride(1) == 72 and index_cache.stride(2) == 1
+    _check_index_insert(index_k, index_cache)
     _nvfp4_index_insert_kernel[(n,)](
         index_k,
         slot_mapping,

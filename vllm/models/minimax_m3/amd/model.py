@@ -1192,10 +1192,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         main_slot_mapping: torch.Tensor,
         fwd_slot_mapping: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """gfx1250: HIP norm + RoPE in place on `qkv`, then Triton NVFP4 K/V
-        insert and the plain index-K insert; returns q, index-q."""
+        """gfx1250: HIP norm + RoPE in place on `qkv`, then one Triton launch
+        quantizing K / V (and NVFP4 index K) into the caches, or the plain
+        index-K insert for a bf16 / fp8 index cache; returns q, index-q."""
         from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
-            minimax_m3_nvfp4_index_insert,
             minimax_m3_nvfp4_kv_insert,
         )
         from vllm.models.minimax_m3.amd.ops.sparse_pa import (
@@ -1205,6 +1205,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         num_tokens = qkv.shape[0]
         q = qkv.new_empty((num_tokens, self.q_size))
         index_q = None
+        index_insert: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[()] = ()
         k_start = self.q_size
         v_start = k_start + self.kv_size
         if self.skip_index_topk:
@@ -1245,16 +1246,19 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 index_q_out=index_q,
             )
             index_k_start = v_start + self.kv_size + self.index_q_size
-            index_insert = (
-                minimax_m3_nvfp4_index_insert
-                if self.indexer.index_cache.dtype == torch.uint8
-                else minimax_m3_insert_index_cache
-            )
-            index_insert(
-                qkv[:, index_k_start : index_k_start + self.idx_head_dim],
-                self.indexer.index_cache.kv_cache,
-                fwd_slot_mapping[self.indexer.index_cache.prefix],
-            )
+            index_k = qkv[:, index_k_start : index_k_start + self.idx_head_dim]
+            index_slot_mapping = fwd_slot_mapping[self.indexer.index_cache.prefix]
+            if self.indexer.index_cache.dtype == torch.uint8:
+                # NVFP4 index pages: quantized in the K/V insert's launch.
+                index_insert = (
+                    index_k,
+                    self.indexer.index_cache.kv_cache,
+                    index_slot_mapping,
+                )
+            else:
+                minimax_m3_insert_index_cache(
+                    index_k, self.indexer.index_cache.kv_cache, index_slot_mapping
+                )
         minimax_m3_nvfp4_kv_insert(
             qkv[:, k_start:v_start].view(num_tokens, self.num_kv_heads, self.head_dim),
             qkv[:, v_start : v_start + self.kv_size].view(
@@ -1264,6 +1268,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             main_slot_mapping,
             self._k_scale,
             self._v_scale,
+            *index_insert,
         )
         return q, index_q
 
