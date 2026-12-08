@@ -437,3 +437,60 @@ def minimax_m3_nvfp4_kv_dequant_pages(
         HAS_SCALE=has_scale,
     )
     return pages
+
+
+@triton.jit
+def _nvfp4_index_dequant_pages_kernel(
+    cache_ptr,
+    stride_page,
+    block_table_ptr,
+    stride_bt,
+    seq_lens_ptr,
+    page_start_ptr,
+    out_ptr,  # [total_pages, 128, 128]
+):
+    i = tl.program_id(0)  # logical block of the request
+    b = tl.program_id(1)
+    if i >= (tl.load(seq_lens_ptr + b) + _BLOCK_C - 1) // _BLOCK_C:
+        return
+    page = tl.load(block_table_ptr + b * stride_bt + i).to(tl.int64)
+    keys = nvfp4_index_tile(cache_ptr + page * stride_page).to(tl.float32)
+    keys = keys * NVFP4_TILE_UNIT
+    if out_ptr.dtype.element_ty == tl.float8e4nv:
+        keys = tl.clamp(keys, -448.0, 448.0)  # satfinite; the store rounds (RNE)
+    t = tl.arange(0, _BLOCK_C)[:, None]
+    d = tl.arange(0, 128)[None, :]
+    dst = (tl.load(page_start_ptr + b) + i).to(tl.int64)
+    tl.store(
+        out_ptr + dst * (_BLOCK_C * 128) + t * 128 + d,
+        keys.to(out_ptr.dtype.element_ty),
+    )
+
+
+def minimax_m3_nvfp4_index_dequant_pages(
+    index_cache: torch.Tensor,  # uint8 [num_blocks, 128, 72] NVFP4 index pages
+    block_table: torch.Tensor,  # [num_reqs, max_blocks]
+    seq_lens: torch.Tensor,  # [num_reqs] int32
+    page_start: torch.Tensor,  # [num_reqs] int32
+    max_blocks: int,  # >= every ceil(seq_len / 128)
+    total_pages: int,  # >= sum of ceil(seq_len / 128)
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Dequantize every index page the requests score into a compact `dtype`
+    cache `[total_pages, 128, 128]`, laid out by
+    `minimax_m3_nvfp4_kv_dequant_layout`. e2m1 x e4m3 is exact in bf16;
+    float8_e4m3fn keys are `e4m3_rn_satfinite(e2m1 * scale)`, the compact pages
+    the NVIDIA Q8KV8 prefill indexer scores."""
+    pages = torch.empty(
+        max(total_pages, 1), BLOCK, HEAD_DIM, dtype=dtype, device=index_cache.device
+    )
+    _nvfp4_index_dequant_pages_kernel[(max_blocks, seq_lens.shape[0])](
+        index_cache,
+        index_cache.stride(0),
+        block_table,
+        block_table.stride(0),
+        seq_lens,
+        page_start,
+        pages,
+    )
+    return pages
