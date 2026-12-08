@@ -18,15 +18,15 @@ head selects its own block ids for the block-sparse attention kernels in
 
 import torch
 
+from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+    NVFP4_TILE_UNIT,
+    nvfp4_index_tile,
+)
 from vllm.models.minimax_m3.amd.ops.sparse_pa import (
     PAGES_PER_SPARSE_BLOCK,
     _write_sparse_block_table_row_from_values,
 )
 from vllm.platforms import current_platform
-from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
-    NVFP4_TILE_UNIT,
-    nvfp4_index_tile,
-)
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 

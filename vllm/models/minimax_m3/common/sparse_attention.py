@@ -528,7 +528,10 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         q = query[:num_tokens].view(-1, self.num_heads, hd)
         out = output[:num_tokens].view(-1, self.num_heads, hd)
         scaled = self.use_fp8_kv or self.use_nvfp4_kv
-        attn_prefill, attn_decode = minimax_m3_sparse_attn, minimax_m3_sparse_attn_decode
+        attn_prefill, attn_decode = (
+            minimax_m3_sparse_attn,
+            minimax_m3_sparse_attn_decode,
+        )
         if self.use_nvfp4_kv:
             # Only the common kernels decode NVFP4 pages (not the ROCm fork).
             from vllm.models.minimax_m3.common.ops import sparse_attn as _common

@@ -78,8 +78,9 @@ def _scaled(values, scale_bytes):
 @triton.jit
 def nvfp4_k_tile(page_ptr, kh, num_kv_heads, tok_mask):
     """K of head `kh` as fp16 `[D, N]` (dims x tokens, `NVFP4_TILE_UNIT` units,
-    no global scale) from a page base pointer. `tok_mask` `[N]` zeroes tokens outside the
-    sequence. Each token's 64 data bytes are contiguous (d = 2 * byte + nibble).
+    no global scale) from a page base pointer. `tok_mask` `[N]` zeroes tokens
+    outside the sequence. Each token's 64 data bytes are contiguous
+    (d = 2 * byte + nibble).
     """
     t = tl.arange(0, _BLOCK_C)
     j = tl.arange(0, _HEAD_DIM_C // 2)
@@ -104,8 +105,8 @@ def nvfp4_k_tile(page_ptr, kh, num_kv_heads, tok_mask):
 @triton.jit
 def nvfp4_v_tile(page_ptr, kh, num_kv_heads, tok_mask):
     """V of head `kh` as fp16 `[N, D]` (tokens x dims, `NVFP4_TILE_UNIT` units,
-    no global scale) from a page base pointer. A token octet's 512 data bytes are contiguous
-    (4 bytes per dim, two tokens per byte), read here as `[D, 16, 4]`.
+    no global scale) from a page base pointer. A token octet's 512 data bytes are
+    contiguous (4 bytes per dim, two tokens per byte), read here as `[D, 16, 4]`.
     """
     side = page_ptr + num_kv_heads * _HEAD_BYTES_C
     d = tl.arange(0, _HEAD_DIM_C)[:, None, None]
@@ -207,12 +208,11 @@ def _nvfp4_kv_insert_kernel(
 ):
     tok = tl.program_id(0)
     kh = tl.program_id(1)
-    if HAS_INDEX:
-        if kh == num_kv_heads:
-            _index_insert_token(
-                ik_ptr, islot_ptr, icache_ptr, stride_ikn, stride_ipage, tok
-            )
-            return
+    if HAS_INDEX and kh == num_kv_heads:
+        _index_insert_token(
+            ik_ptr, islot_ptr, icache_ptr, stride_ikn, stride_ipage, tok
+        )
+        return
     slot = tl.load(slot_ptr + tok)
     if slot < 0:
         return
