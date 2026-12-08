@@ -23,7 +23,10 @@ from vllm.models.minimax_m3.amd.ops.sparse_pa import (
     _write_sparse_block_table_row_from_values,
 )
 from vllm.platforms import current_platform
-from vllm.models.minimax_m3.amd.ops.nvfp4_triton import nvfp4_index_tile
+from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+    NVFP4_TILE_UNIT,
+    nvfp4_index_tile,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 
@@ -242,7 +245,7 @@ def _index_block_score_kernel(
     # 2. Perform the load by providing the multi-dimensional offset directly
     q = q_desc.load([pid_q * BLOCK_SIZE_Q, 0])
     if NVFP4_INDEX:
-        q = q.to(tl.bfloat16)
+        q = q.to(tl.float16)
     q_start = prefix_len + pid_q * BLOCK_SIZE_Q
 
     off_q = tl.arange(0, BLOCK_SIZE_Q) + pid_q * BLOCK_SIZE_Q + prefix_len
@@ -261,9 +264,7 @@ def _index_block_score_kernel(
         # allocation is multiple of BLOCK_SIZE_K.
         # for tokens beyond seqlen, they will be masked in qk later.
         if NVFP4_INDEX:
-            k = nvfp4_index_tile(
-                ik_cache_ptr + page * stride_ik_blk, off_k[None, :], off_d[:, None]
-            ).to(tl.bfloat16)
+            k = tl.trans(nvfp4_index_tile(ik_cache_ptr + page * stride_ik_blk))
         else:
             k = tl.load(
                 ik_cache_ptr
@@ -272,6 +273,8 @@ def _index_block_score_kernel(
                 + off_d[:, None] * stride_ik_d,
             )
         qk = tl.dot(q, k)
+        if NVFP4_INDEX:
+            qk = qk * NVFP4_TILE_UNIT
         # apply causal mask as needed
         if q_start < i + BLOCK_SIZE_K:
             qk = tl.where(off_q[:, None] >= pos[None, :], qk, float("-inf"))
@@ -495,7 +498,7 @@ def _decode_index_score_kernel(
         other=0.0,
     )  # [D,HQ]
     if NVFP4_INDEX:
-        q = q.to(tl.bfloat16)
+        q = q.to(tl.float16)
     for blk in tl.range(chunk_start_block, chunk_end_block):
         page = tl.load(bt_row + blk).to(tl.int64)
         pos = blk * BLOCK_SIZE_K + off_k
@@ -504,9 +507,7 @@ def _decode_index_score_kernel(
         # allocation is multiple of BLOCK_SIZE_K.
         # for tokens beyond seqlen, they will be masked in qk later.
         if NVFP4_INDEX:
-            k = nvfp4_index_tile(
-                ik_cache_ptr + page * stride_ik_blk, off_k[:, None], off_d[None, :]
-            ).to(tl.bfloat16)  # [N,D]
+            k = nvfp4_index_tile(ik_cache_ptr + page * stride_ik_blk)  # [N,D]
         else:
             k = tl.load(
                 ik_cache_ptr
@@ -525,6 +526,8 @@ def _decode_index_score_kernel(
             # accumulates in fp32 so the per-block max score is exact for the
             # fp8 indexer too.
             kq = tl.dot(k, q, out_dtype=tl.float32)  # [N,HQ]
+        if NVFP4_INDEX:
+            kq = kq * NVFP4_TILE_UNIT
         kq = tl.where(pos_mask & q_mask[None, :], kq, float("-inf"))
         score = tl.max(kq, axis=0)  # [HQ]
         is_visible_block = blk < num_blocks_q
@@ -611,15 +614,13 @@ def _decode_index_score_mapped_range(
             other=0.0,
         )
         if NVFP4_INDEX:
-            q = q.to(tl.bfloat16)
+            q = q.to(tl.float16)
         for blk in tl.range(chunk_start_block, chunk_end_block):
             page = tl.load(bt_row + blk).to(tl.int64)
             pos = blk * BLOCK_SIZE_K + off_k
             pos_mask = pos[:, None] < kv_len[None, :]
             if NVFP4_INDEX:
-                k = nvfp4_index_tile(
-                    ik_cache_ptr + page * stride_ik_blk, off_k[:, None], off_d[None, :]
-                ).to(tl.bfloat16)
+                k = nvfp4_index_tile(ik_cache_ptr + page * stride_ik_blk)
             else:
                 k = tl.load(
                     ik_cache_ptr
@@ -635,6 +636,8 @@ def _decode_index_score_mapped_range(
                 )[:, None]
             else:
                 kq = tl.dot(k, q, out_dtype=tl.float32)
+            if NVFP4_INDEX:
+                kq = kq * NVFP4_TILE_UNIT
             kq = tl.where(
                 pos_mask & q_mask[None, :],
                 kq,

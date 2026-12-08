@@ -52,47 +52,39 @@ def _e4m3_value(b):
     return tl.where(e == 0, m * 0.001953125, normal)  # subnormal: m * 2^-9
 
 
-@triton.jit
-def _e2m1_bits_value(code):
-    """E2M1 nibble (int32, 0..15) -> fp32, assembled from its bits."""
-    e = (code >> 1) & 3
-    m = code & 1
-    mag = tl.where(e == 0, m * 0x3F000000, ((e + 126) << 23) | (m << 22))
-    return (mag | ((code & 8) << 28)).to(tl.float32, bitcast=True)
+# The tile decoders return fp16 in units of 2^-14: placing an e2m1 nibble's
+# three magnitude bits as an fp16 exponent/mantissa gives e2m1 * 2^-14 exactly
+# (e = 0 lands on the fp16 subnormals), and e2m1 x e4m3 x 2^-14 stays exact in
+# fp16 (<= 6 significant bits, >= 2^-24). Callers fold this factor into a
+# scalar scale.
+NVFP4_TILE_UNIT = tl.constexpr(2.0**14)
 
 
 @triton.jit
-def _e4m3_bits_value(b):
-    """Non-negative e4m3fn byte (int32) -> fp32, assembled from its bits."""
-    e = (b >> 3) & 15
-    m = b & 7
-    normal = (((e + 120) << 23) | (m << 20)).to(tl.float32, bitcast=True)
-    return tl.where(e == 0, m.to(tl.float32) * 0.001953125, normal)  # m * 2^-9
+def _fp4_pairs_f16(data):
+    """uint8 `[..., n]` -> fp16 `[..., n, 2]` (low, high nibble) in 2^-14 units."""
+    b = data.to(tl.int16)
+    lo = ((b & 7) << 9) | ((b & 8) << 12)
+    hi = ((b & 0x70) << 5) | ((b & 0x80) << 8)
+    return tl.join(lo.to(tl.float16, bitcast=True), hi.to(tl.float16, bitcast=True))
 
 
 @triton.jit
-def _group_scales(s):
-    """Scale bytes `[128 tokens, 8 groups]` -> fp32 `[128, 128]` (16 dims per group)."""
-    v = _e4m3_bits_value(s)
-    return tl.reshape(tl.broadcast_to(v[:, :, None], (128, 8, 16)), (128, 128))
+def _scaled(values, scale_bytes):
+    """fp16 e2m1 values x e4m3 scale bytes (broadcast alike); exact in fp16."""
+    return values * scale_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float16)
 
 
 @triton.jit
 def nvfp4_k_tile(page_ptr, kh, num_kv_heads, tok_mask):
-    """K of head `kh` as fp32 `[D, N]` (dims x tokens) from a page base pointer.
-
-    `tok_mask` `[N]` zeroes tokens outside the sequence. Each token's 64 data
-    bytes are contiguous, so the page is read with whole-row loads.
+    """K of head `kh` as fp16 `[D, N]` (dims x tokens, `NVFP4_TILE_UNIT` units,
+    no global scale) from a page base pointer. `tok_mask` `[N]` zeroes tokens outside the
+    sequence. Each token's 64 data bytes are contiguous (d = 2 * byte + nibble).
     """
     t = tl.arange(0, _BLOCK_C)
     j = tl.arange(0, _HEAD_DIM_C // 2)
-    data = tl.load(
-        page_ptr + kh * _HEAD_DATA_C + t[:, None] * 64 + j[None, :],
-        mask=tok_mask[:, None],
-        other=0,
-    ).to(tl.int32)
-    # d = 2j + nibble
-    code = tl.reshape(tl.join(data & 15, data >> 4), (_BLOCK_C, _HEAD_DIM_C))
+    data = tl.load(page_ptr + kh * _HEAD_DATA_C + t[:, None] * 64 + j[None, :])
+    values = tl.reshape(_fp4_pairs_f16(data), (_BLOCK_C, _HEAD_DIM_C))
     g = tl.arange(0, 8)[None, :]
     r = t % 32
     n = 4 * (r // 8) + r % 4
@@ -104,33 +96,33 @@ def nvfp4_k_tile(page_ptr, kh, num_kv_heads, tok_mask):
         page_ptr + num_kv_heads * _HEAD_DATA_C + kh * _HEAD_SCALE_C + sb,
         mask=tok_mask[:, None],
         other=0,
-    ).to(tl.int32)
-    return tl.trans(_e2m1_bits_value(code) * _group_scales(s))
+    )
+    s = tl.reshape(tl.broadcast_to(s[:, :, None], (_BLOCK_C, 8, 16)), (_BLOCK_C, 128))
+    return tl.trans(_scaled(values, s))
 
 
 @triton.jit
 def nvfp4_v_tile(page_ptr, kh, num_kv_heads, tok_mask):
-    """V of head `kh` as fp32 `[N, D]` (tokens x dims) from a page base pointer.
-
-    A token octet's 512 data bytes are contiguous (4 bytes per dim, two tokens
-    per byte), so the page is read as one contiguous `[16, 128, 4]` block.
+    """V of head `kh` as fp16 `[N, D]` (tokens x dims, `NVFP4_TILE_UNIT` units,
+    no global scale) from a page base pointer. A token octet's 512 data bytes are contiguous
+    (4 bytes per dim, two tokens per byte), read here as `[D, 16, 4]`.
     """
     side = page_ptr + num_kv_heads * _HEAD_BYTES_C
-    o = tl.arange(0, _BLOCK_C // 8)[:, None, None]
-    d = tl.arange(0, _HEAD_DIM_C)[None, :, None]
+    d = tl.arange(0, _HEAD_DIM_C)[:, None, None]
+    o = tl.arange(0, _BLOCK_C // 8)[None, :, None]
     i = tl.arange(0, 4)[None, None, :]
-    data = tl.load(side + kh * _HEAD_DATA_C + o * 512 + d * 4 + i).to(tl.int32)
-    code = tl.reshape(tl.join(data & 15, data >> 4), (_BLOCK_C // 8, _HEAD_DIM_C, 8))
-    # t = 8o + w
-    code = tl.reshape(tl.permute(code, (0, 2, 1)), (_BLOCK_C, _HEAD_DIM_C))
-    t = tl.arange(0, _BLOCK_C)[:, None]
-    g = tl.arange(0, 8)[None, :]
+    data = tl.load(side + kh * _HEAD_DATA_C + o * 512 + d * 4 + i)
+    # [D, N] with t = 8 * octet + 2 * byte + nibble
+    values = tl.reshape(_fp4_pairs_f16(data), (_HEAD_DIM_C, _BLOCK_C))
+    t = tl.arange(0, _BLOCK_C)[None, :]
+    g = tl.arange(0, 8)[:, None]
     s = tl.load(
         side + num_kv_heads * _HEAD_DATA_C + kh * _HEAD_SCALE_C + g * _BLOCK_C + t,
-        mask=tok_mask[:, None],
+        mask=tok_mask[None, :],
         other=0,
-    ).to(tl.int32)
-    return _e2m1_bits_value(code) * _group_scales(s)
+    )
+    s = tl.reshape(tl.broadcast_to(s[:, None, :], (8, 16, _BLOCK_C)), (128, _BLOCK_C))
+    return tl.trans(_scaled(values, s))
 
 
 @triton.jit
@@ -169,7 +161,9 @@ def _e2m1_code(y):
                 tl.where(
                     a < 1.75,
                     3,
-                    tl.where(a <= 2.5, 4, tl.where(a < 3.5, 5, tl.where(a <= 5.0, 6, 7))),
+                    tl.where(
+                        a <= 2.5, 4, tl.where(a < 3.5, 5, tl.where(a <= 5.0, 6, 7))
+                    ),
                 ),
             ),
         ),
@@ -283,12 +277,18 @@ def minimax_m3_nvfp4_kv_insert(
 # token-major, no swizzle, no global scale (the FlyDSL index page bytes).
 # ---------------------------------------------------------------------------
 @triton.jit
-def nvfp4_index_tile(page_ptr, t, d):
-    """Index keys at (token `t`, dim `d`) broadcast index tensors -> fp32."""
-    data = tl.load(page_ptr + t * 64 + d // 2)
-    code = (data.to(tl.int32) >> ((d % 2) * 4)) & 15
-    s = tl.load(page_ptr + 8192 + t * 8 + d // 16).to(tl.int32)
-    return _e2m1_value(code) * _e4m3_value(s)
+def nvfp4_index_tile(page_ptr):
+    """A page's index keys as fp16 `[N, D]` (tokens x dims, `NVFP4_TILE_UNIT`
+    units): 64 data bytes per token (d = 2 * byte + nibble), then 8 plain e4m3
+    group scales per token."""
+    t = tl.arange(0, _BLOCK_C)[:, None]
+    values = tl.reshape(
+        _fp4_pairs_f16(tl.load(page_ptr + t * 64 + tl.arange(0, 64)[None, :])),
+        (_BLOCK_C, 128),
+    )
+    s = tl.load(page_ptr + 8192 + t * 8 + tl.arange(0, 8)[None, :])
+    s = tl.reshape(tl.broadcast_to(s[:, :, None], (_BLOCK_C, 8, 16)), (_BLOCK_C, 128))
+    return _scaled(values, s)
 
 
 @triton.jit
@@ -362,8 +362,10 @@ def _nvfp4_kv_dequant_pages_kernel(
     page = tl.load(block_table_ptr + b * stride_bt + i).to(tl.int64)
     base = cache_ptr + page * stride_page
     every = tl.full((_BLOCK_C,), 1, tl.int1)
-    k = nvfp4_k_tile(base, kh, num_kv_heads, every)  # [D, N]
-    v = nvfp4_v_tile(base, kh, num_kv_heads, every)  # [N, D]
+    k = nvfp4_k_tile(base, kh, num_kv_heads, every).to(tl.float32)  # [D, N]
+    v = nvfp4_v_tile(base, kh, num_kv_heads, every).to(tl.float32)  # [N, D]
+    k = k * NVFP4_TILE_UNIT
+    v = v * NVFP4_TILE_UNIT
     if HAS_SCALE:
         k = k * tl.load(k_scale_ptr)
         v = v * tl.load(v_scale_ptr)

@@ -19,7 +19,11 @@ leaves the prefill kernels (which parallelize over the query dim) idle.
 
 import torch
 
-from vllm.models.minimax_m3.amd.ops.nvfp4_triton import nvfp4_k_tile, nvfp4_v_tile
+from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+    NVFP4_TILE_UNIT,
+    nvfp4_k_tile,
+    nvfp4_v_tile,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -177,11 +181,14 @@ def _gqa_sparse_fwd_kernel(
                     )
                     k = (k * k_scale[None, :]).to(q.dtype)
             if NVFP4_KV_HEADS > 0:
-                k = nvfp4_k_tile(
-                    kv_cache_ptr + page * stride_kv_blk,
-                    pid_kh,
-                    NVFP4_KV_HEADS,
-                    pos_mask,
+                k = (
+                    nvfp4_k_tile(
+                        kv_cache_ptr + page * stride_kv_blk,
+                        pid_kh,
+                        NVFP4_KV_HEADS,
+                        pos_mask,
+                    ).to(tl.float32)
+                    * NVFP4_TILE_UNIT
                 )
                 if KV_SCALE_MODE == 1:
                     k = k * tl.load(k_scale_ptr)
@@ -219,11 +226,14 @@ def _gqa_sparse_fwd_kernel(
                     )
                     v = (v * v_scale[:, None]).to(q.dtype)
             if NVFP4_KV_HEADS > 0:
-                v = nvfp4_v_tile(
-                    kv_cache_ptr + page * stride_kv_blk,
-                    pid_kh,
-                    NVFP4_KV_HEADS,
-                    pos_mask,
+                v = (
+                    nvfp4_v_tile(
+                        kv_cache_ptr + page * stride_kv_blk,
+                        pid_kh,
+                        NVFP4_KV_HEADS,
+                        pos_mask,
+                    ).to(tl.float32)
+                    * NVFP4_TILE_UNIT
                 )
                 if KV_SCALE_MODE == 1:
                     v = v * tl.load(v_scale_ptr)
@@ -312,6 +322,12 @@ def _gqa_sparse_decode_kernel(
     NVFP4_KV_HEADS: tl.constexpr = 0,  # > 0: NVFP4 pages (amd/ops/nvfp4_triton)
 ):
     sm_scale_log2e = sm_scale * 1.4426950409
+    if NVFP4_KV_HEADS > 0:
+        # NVFP4 tiles are fp16 in NVFP4_TILE_UNIT units without the global
+        # scale: fold both into the logit scale (and the output scale below).
+        sm_scale_log2e = sm_scale_log2e * NVFP4_TILE_UNIT
+        if KV_SCALE_MODE == 1:
+            sm_scale_log2e = sm_scale_log2e * tl.load(k_scale_ptr)
     # split-K over the topk dimension: pid(0) folds (query-token, chunk).
     pid_bc, pid_kh = tl.program_id(0), tl.program_id(1)
     pid_b = pid_bc % total_q
@@ -366,6 +382,8 @@ def _gqa_sparse_decode_kernel(
         mask=hd_mask,
         other=0.0,
     )
+    if NVFP4_KV_HEADS > 0:
+        q = q.to(tl.float16)  # fp16 dots against the fp16 NVFP4 tiles
 
     cur_idx_ptr = idx_base + chunk_start_topk * stride_tk
     for _ in tl.range(chunk_start_topk, chunk_end_topk):
@@ -406,9 +424,6 @@ def _gqa_sparse_decode_kernel(
             k = nvfp4_k_tile(
                 kv_cache_ptr + page * stride_kv_blk, pid_kh, NVFP4_KV_HEADS, pos_mask
             )
-            if KV_SCALE_MODE == 1:
-                k = k * tl.load(k_scale_ptr)
-            k = k.to(q.dtype)
         qk = tl.zeros((BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
         qk += tl.where(pos_mask[None, :], 0, float("-inf"))
         qk += tl.dot(q, k) * sm_scale_log2e
@@ -444,9 +459,6 @@ def _gqa_sparse_decode_kernel(
             v = nvfp4_v_tile(
                 kv_cache_ptr + page * stride_kv_blk, pid_kh, NVFP4_KV_HEADS, pos_mask
             )
-            if KV_SCALE_MODE == 1:
-                v = v * tl.load(v_scale_ptr)
-            v = v.to(q.dtype)
         acc_o += tl.dot(p.to(v.dtype), v)
         lse_ij = m_safe + tl.log2(tl.exp2(lse_i - m_safe) + l_ij)
         m_i = tl.where(valid_blk, m_safe, m_i)
@@ -458,6 +470,10 @@ def _gqa_sparse_decode_kernel(
     # Empty chunks for active rows must store zero output; otherwise the merge
     # can hit 0 * NaN. All-empty padded rows may still produce NaNs in merge.
     scale = tl.where(lse_i > float("-inf"), tl.exp2(m_i - lse_i), tl.zeros_like(lse_i))
+    if NVFP4_KV_HEADS > 0:
+        scale = scale * NVFP4_TILE_UNIT
+        if KV_SCALE_MODE == 1:
+            scale = scale * tl.load(v_scale_ptr)
     acc_o = acc_o * scale[:, None]
     tl.store(
         o_ptr
